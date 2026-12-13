@@ -44,6 +44,21 @@ test('composeBandcampSearchUrl composes a search URL with item_type=a', () => {
     );
 });
 
+test('Bandcamp logs that it returns a search link rather than selecting a candidate', () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+        const url = composeBandcampSearchUrl('Artist', 'Album', 'album');
+        const line = lines.find((entry) => entry.includes('Created Bandcamp search link'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.url, url);
+        assert.match(context.selection, /no candidate/);
+    } finally {
+        console.log = originalLog;
+    }
+});
+
 const bandcampTrack: Track = {
     type: 'track',
     name: 'Graceful (Title Track)',

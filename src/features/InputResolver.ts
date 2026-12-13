@@ -1,5 +1,4 @@
 import {
-    BandcampAlbumDetails,
     getBandcampAlbumDetailsFromUrl,
     getBandcampTrackDetailsFromUrl,
     getBandcampUrlType,
@@ -19,12 +18,12 @@ import {
     getAppleMusicUrlType,
     parseAppleMusicUrl,
 } from './AppleMusic/AppleMusicInput';
+import { getDeezerInputDetails, parseDeezerUrl } from './DeezerInput';
+import { getTidalInputDetails, parseTidalUrl } from './TidalInput';
+import { InputItemDetails } from '../types/inputItem';
 
-export type InputSource = 'spotify' | 'bandcamp' | 'appleMusic';
-
-export type InputItemDetails = (ReturnType<typeof getSpotifyAlbumDetails> | BandcampAlbumDetails) & {
-    itemType: 'album' | 'track';
-};
+export type { InputItemDetails } from '../types/inputItem';
+export type InputSource = 'spotify' | 'bandcamp' | 'appleMusic' | 'deezer' | 'tidal';
 
 export interface ResolvedInput {
     source: InputSource;
@@ -33,11 +32,13 @@ export interface ResolvedInput {
     spotifyUrl?: string;
     bandcampUrl?: string;
     appleMusicUrl?: string;
+    deezerUrl?: string;
+    tidalUrl?: string;
 }
 
 export class InvalidInputUrlError extends Error {
     constructor() {
-        super('Invalid URL. Expected a Spotify, Bandcamp, or Apple Music album or track URL');
+        super('Invalid URL. Expected a Spotify, Bandcamp, Apple Music, Deezer, or Tidal album or track URL');
     }
 }
 
@@ -63,6 +64,16 @@ export function detectInputSource(url: string): { source: InputSource; itemType:
     try {
         parseAppleMusicUrl(url);
         return { source: 'appleMusic', itemType: getAppleMusicUrlType(url) };
+    } catch {
+    }
+
+    try {
+        return { source: 'deezer', itemType: parseDeezerUrl(url).itemType };
+    } catch {
+    }
+
+    try {
+        return { source: 'tidal', itemType: parseTidalUrl(url).itemType };
     } catch {
     }
 
@@ -134,6 +145,14 @@ export async function resolveInputFromUrl(url: string): Promise<ResolvedInput> {
             },
             bandcampUrl: url,
         };
+    }
+
+    if (source === 'deezer') {
+        return { source, itemType, ...await getDeezerInputDetails(url) };
+    }
+
+    if (source === 'tidal') {
+        return { source, itemType, ...await getTidalInputDetails(url) };
     }
 
     if (itemType === 'track') {

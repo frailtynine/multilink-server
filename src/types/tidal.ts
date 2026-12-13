@@ -6,6 +6,10 @@ export interface TidalTrackRelationship {
 export interface TidalTrack {
     id: string;
     type: string;
+    relationships?: {
+        artists?: { data?: TidalTrackRelationship[] };
+    };
+    artistNames?: string[];
     attributes?: {
         title?: string;
         releaseDate?: string;
@@ -14,17 +18,19 @@ export interface TidalTrack {
 }
 
 export interface TidalSearchResponse {
-    data?: {
-        relationships?: {
-            albums?: {
-                data?: TidalAlbumRelationship[];
-            };
-            tracks?: {
-                data?: TidalTrackRelationship[];
-            };
+    data?: TidalSearchResult | TidalSearchResult[];
+    included?: TidalIncludedResource[];
+}
+
+export interface TidalSearchResult {
+    relationships?: {
+        albums?: {
+            data?: TidalAlbumRelationship[];
+        };
+        tracks?: {
+            data?: TidalTrackRelationship[];
         };
     };
-    included?: TidalIncludedResource[];
 }
 
 export type TidalIncludedResource = TidalAlbum | TidalArtist | TidalTrack;

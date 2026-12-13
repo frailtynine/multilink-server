@@ -1,5 +1,8 @@
 import { releaseDatesMatch } from '../utils/releaseDate';
 import { findMatchingAlbum } from '../utils/albumMatching';
+import { describeAlbumMatch } from '../utils/albumMatchLogging';
+import { getLogger } from '../logging/logger';
+import { evaluateTrackMatch, findMatchingTrack } from '../utils/trackMatching';
 import {
     TidalAlbum,
     TidalArtist,
@@ -8,6 +11,8 @@ import {
     TidalTrack,
     TidalTrackRelationship,
 } from '../types/tidal';
+
+const logger = getLogger('tidal');
 
 interface TidalAlbumCandidate {
     album: TidalAlbum;
@@ -32,7 +37,7 @@ function getTidalCredentials(): { clientId: string; clientSecret: string } {
     return { clientId, clientSecret };
 }
 
-async function getAccessToken(): Promise<string> {
+export async function getTidalAccessToken(): Promise<string> {
     const { clientId, clientSecret } = getTidalCredentials();
     const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 
@@ -48,6 +53,7 @@ async function getAccessToken(): Promise<string> {
     });
 
     if (!response.ok) {
+        logger.warn('Tidal authentication failed', { status: response.status });
         throw new Error(`Tidal auth failed: ${response.status}`);
     }
 
@@ -64,10 +70,6 @@ function isAlbum(result: TidalIncludedResource): result is TidalAlbum {
     return result.type === 'albums';
 }
 
-function normalizeTitle(title: string): string {
-    return title.replace(/[^a-z0-9]/gi, '').toLowerCase();
-}
-
 function isArtist(result: TidalIncludedResource): result is TidalArtist {
     return result.type === 'artists';
 }
@@ -80,6 +82,8 @@ export function getTidalAlbumUrl(album: TidalAlbum): string | undefined {
 }
 
 function mapTidalCandidates(searchResponse: TidalSearchResponse): TidalAlbumCandidate[] {
+    const searchResult = Array.isArray(searchResponse.data) ? searchResponse.data[0] : searchResponse.data;
+    if (Array.isArray(searchResponse.data) && !searchResult) return [];
     const includedResources = searchResponse.included ?? [];
     const includedAlbums = includedResources.filter(isAlbum);
     const artistsById = new Map(
@@ -91,7 +95,7 @@ function mapTidalCandidates(searchResponse: TidalSearchResponse): TidalAlbumCand
         (artistName): artistName is string => Boolean(artistName),
     );
 
-    const orderedAlbumIds = (searchResponse.data?.relationships?.albums?.data ?? [])
+    const orderedAlbumIds = (searchResult?.relationships?.albums?.data ?? [])
         .filter((relationship) => relationship.type === 'albums')
         .map((relationship) => relationship.id);
     const albumsToMap = orderedAlbumIds.length > 0
@@ -155,11 +159,14 @@ async function searchTidalCandidates(
     artistName: string,
 ): Promise<TidalAlbumCandidate[]> {
     const query = `${artistName} ${albumName}`;
-    const searchUrl = new URL(`https://openapi.tidal.com/v2/searchResults/${encodeURIComponent(query)}`);
+    const searchUrl = new URL('https://openapi.tidal.com/v2/searchResults');
 
+    searchUrl.searchParams.set('filter[query]', query);
     searchUrl.searchParams.set('include', 'albums,artists');
     searchUrl.searchParams.set('countryCode', 'US');
     searchUrl.searchParams.set('explicitFilter', 'INCLUDE');
+
+    logger.info('Searching Tidal catalog', { term: query, include: 'albums,artists', countryCode: 'US', explicitFilter: 'INCLUDE' });
 
     const response = await fetch(searchUrl, {
         method: 'GET',
@@ -170,6 +177,8 @@ async function searchTidalCandidates(
     });
 
     if (!response.ok) {
+        const body = await response.text();
+        logger.warn('Tidal catalog search failed', { type: 'albums', status: response.status, body: body.slice(0, 2000) });
         throw new Error(`Tidal search failed: ${response.status}`);
     }
 
@@ -187,11 +196,21 @@ function isTrack(result: TidalIncludedResource): result is TidalTrack {
 }
 
 export function extractTidalTracks(searchResponse: TidalSearchResponse): TidalTrack[] {
-    const relatedTrackIds = searchResponse.data?.relationships?.tracks?.data
+    const searchResult = Array.isArray(searchResponse.data) ? searchResponse.data[0] : searchResponse.data;
+    if (Array.isArray(searchResponse.data) && !searchResult) return [];
+    const relatedTrackIds = searchResult?.relationships?.tracks?.data
         ?.filter(isTrackRelationship)
         .map(({ id }) => id) ?? [];
 
-    const includedTracks = (searchResponse.included ?? []).filter(isTrack);
+    const included = searchResponse.included ?? [];
+    const artistsById = new Map(included.filter(isArtist).map((artist) => [artist.id, artist.attributes?.name]));
+    const includedTracks: TidalTrack[] = included.filter(isTrack).map((track) => ({
+        ...track,
+        artistNames: (track.relationships?.artists?.data ?? [])
+            .filter((artist) => artist.type === 'artists')
+            .map((artist) => artistsById.get(artist.id))
+            .filter((name): name is string => Boolean(name)),
+    }));
 
     if (relatedTrackIds.length === 0) {
         return includedTracks;
@@ -207,15 +226,13 @@ export function extractTidalTracks(searchResponse: TidalSearchResponse): TidalTr
 export function findMatchingTidalTrack(
     tracks: TidalTrack[],
     requestedTrackName: string,
+    requestedArtistName: string,
 ): TidalTrack | undefined {
-    const normalizedRequestedTrackName = normalizeTitle(requestedTrackName);
-    const tracksWithMatchingTitle = tracks.filter((track) => {
-        const trackTitle = track.attributes?.title;
-
-        return trackTitle !== undefined && normalizeTitle(trackTitle) === normalizedRequestedTrackName;
+    return findMatchingTrack({
+        tracks, requestedTrackName, requestedArtistName,
+        getTrackName: (track) => track.attributes?.title,
+        getArtistNames: (track) => track.artistNames ?? [],
     });
-
-    return (tracksWithMatchingTitle.length > 0 ? tracksWithMatchingTitle : tracks)[0];
 }
 
 export function getTidalTrackUrl(track: TidalTrack): string | undefined {
@@ -231,11 +248,14 @@ async function searchTidalTracks(
     artistName: string,
 ): Promise<TidalTrack[]> {
     const query = `${artistName} ${trackName}`;
-    const searchUrl = new URL(`https://openapi.tidal.com/v2/searchResults/${encodeURIComponent(query)}`);
+    const searchUrl = new URL('https://openapi.tidal.com/v2/searchResults');
 
-    searchUrl.searchParams.set('include', 'tracks');
+    searchUrl.searchParams.set('filter[query]', query);
+    searchUrl.searchParams.set('include', 'tracks,tracks.artists');
     searchUrl.searchParams.set('countryCode', 'US');
     searchUrl.searchParams.set('explicitFilter', 'INCLUDE');
+
+    logger.info('Searching Tidal catalog', { term: query, include: 'tracks,tracks.artists', countryCode: 'US', explicitFilter: 'INCLUDE' });
 
     const response = await fetch(searchUrl, {
         method: 'GET',
@@ -246,6 +266,8 @@ async function searchTidalTracks(
     });
 
     if (!response.ok) {
+        const body = await response.text();
+        logger.warn('Tidal catalog search failed', { type: 'tracks', status: response.status, body: body.slice(0, 2000) });
         throw new Error(`Tidal search failed: ${response.status}`);
     }
 
@@ -260,12 +282,23 @@ async function getTidalUrl(
     spotifyReleaseDate?: string,
     itemType: 'album' | 'track' = 'album',
 ): Promise<string> {
-    const accessToken = await getAccessToken();
+    logger.info('Finding Tidal item', { name: albumName, artistName, releaseDate: spotifyReleaseDate, itemType });
+    const accessToken = await getTidalAccessToken();
 
     if (itemType === 'track') {
         const tracks = await searchTidalTracks(accessToken, albumName, artistName);
-        const matchingTrack = findMatchingTidalTrack(tracks, albumName);
+        const matchingTrack = findMatchingTidalTrack(tracks, albumName, artistName);
         const trackUrl = matchingTrack ? getTidalTrackUrl(matchingTrack) : undefined;
+
+        logger.info('Tidal track search results', {
+            name: albumName, artistName,
+            selection: 'artist match required; prefer exact title, otherwise first artist match',
+            candidates: tracks.map((track) => ({ id: track.id, name: track.attributes?.title, releaseDate: track.attributes?.releaseDate,
+                artistNames: track.artistNames, url: getTidalTrackUrl(track),
+                ...evaluateTrackMatch(albumName, artistName, track.attributes?.title, track.artistNames ?? []) })),
+            selectedId: matchingTrack?.id,
+            outcome: !matchingTrack ? (tracks.length ? 'no matching artist' : 'no results') : trackUrl ? 'matched (title may be a fallback)' : 'selected candidate has no URL',
+        });
 
         if (!trackUrl) {
             throw new Error('Track not found on Tidal');
@@ -287,6 +320,20 @@ async function getTidalUrl(
         requireReleaseDateMatch: true,
     });
     const tidalUrl = matchingCandidate?.url;
+
+    logger.info('Tidal album search results', {
+        name: albumName, artistName, releaseDate: spotifyReleaseDate,
+        selection: 'prefer title, artist and release date match; allow a strong edition variant with a different date',
+        candidates: candidates.map((candidate) => ({
+            id: candidate.album.id, name: candidate.albumName, artistName: candidate.artistNames.join(', '),
+            releaseDate: candidate.releaseDate, url: candidate.url,
+            ...describeAlbumMatch(albumName, artistName, candidate.albumName, candidate.artistNames.join(', '),
+                spotifyReleaseDate ? Boolean(candidate.releaseDate && releaseDatesMatch(spotifyReleaseDate, candidate.releaseDate)) : undefined,
+                Boolean(candidate.releaseDate)),
+        })),
+        selectedId: matchingCandidate?.album.id,
+        outcome: !matchingCandidate ? (candidates.length ? 'no matching candidate or ambiguous variants' : 'no results') : tidalUrl ? 'matched' : 'selected candidate has no URL',
+    });
 
     if (!tidalUrl) {
         throw new Error('Album not found on Tidal');

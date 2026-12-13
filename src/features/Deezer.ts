@@ -6,7 +6,12 @@ import {
     DeezerTrack,
     DeezerTrackSearchResponse,
 } from '../types/deezer';
-import { findMatchingAlbum, normalizeText } from '../utils/albumMatching';
+import { findMatchingAlbum } from '../utils/albumMatching';
+import { describeAlbumMatch } from '../utils/albumMatchLogging';
+import { evaluateTrackMatch, findMatchingTrack } from '../utils/trackMatching';
+import { getLogger } from '../logging/logger';
+
+const logger = getLogger('deezer');
 
 export function createDeezerClient(): DeezerClient {
     return new DeezerPublicApi();
@@ -39,7 +44,14 @@ export async function searchDeezerAlbums(
         .album(albumName)
         .build();
 
-    return client.search.album({ q: query });
+    logger.info('Searching Deezer catalog', { query, type: 'albums' });
+
+    try {
+        return await client.search.album({ q: query });
+    } catch (error) {
+        logger.warn('Deezer catalog search failed', { query, type: 'albums' });
+        throw error;
+    }
 }
 
 export async function searchDeezerTracks(
@@ -47,7 +59,14 @@ export async function searchDeezerTracks(
     artistName: string,
     client: DeezerClient = createDeezerClient(),
 ): Promise<DeezerTrackSearchResponse> {
-    return client.search.track({ q: `${artistName} ${trackName}` });
+    logger.info('Searching Deezer catalog', { query: `${artistName} ${trackName}`, type: 'tracks' });
+    const query = `${artistName} ${trackName}`;
+    try {
+        return await client.search.track({ q: query });
+    } catch (error) {
+        logger.warn('Deezer catalog search failed', { query, type: 'tracks' });
+        throw error;
+    }
 }
 
 export function findMatchingDeezerTrack(
@@ -55,17 +74,11 @@ export function findMatchingDeezerTrack(
     requestedTrackName: string,
     requestedArtistName: string,
 ): DeezerTrack | undefined {
-    const normalizedTrackName = normalizeText(requestedTrackName);
-    const normalizedArtistName = normalizeText(requestedArtistName);
-    const titleMatches = tracks.filter((track) => normalizeText(track.title) === normalizedTrackName);
-    const titleCandidates = titleMatches.length > 0 ? titleMatches : tracks;
-    const artistMatches = titleCandidates.filter((track) => {
-        const artistName = track.artist?.name;
-
-        return artistName !== undefined && normalizeText(artistName) === normalizedArtistName;
+    return findMatchingTrack({
+        tracks, requestedTrackName, requestedArtistName,
+        getTrackName: (track) => track.title,
+        getArtistNames: (track) => [track.artist?.name],
     });
-
-    return (artistMatches.length > 0 ? artistMatches : titleCandidates)[0];
 }
 
 export function getDeezerTrackUrl(track: DeezerTrack): string {
@@ -78,6 +91,7 @@ const getDeezerData = async (
     itemType: 'album' | 'track' = 'album',
     client: DeezerClient = createDeezerClient(),
 ): Promise<string> => {
+    logger.info('Finding Deezer item', { name: albumName, artistName, itemType });
     if (itemType === 'track') {
         const searchResults = await searchDeezerTracks(albumName, artistName, client);
         const matchingTrack = findMatchingDeezerTrack(
@@ -85,6 +99,17 @@ const getDeezerData = async (
             albumName,
             artistName,
         );
+
+        logger.info('Deezer track search results', {
+            name: albumName, artistName,
+            selection: 'artist match required; prefer exact title, otherwise first artist match',
+            candidates: searchResults.data.map((track) => ({
+                id: track.id, name: track.title, artistName: track.artist?.name, releaseDate: track.release_date, url: track.link,
+                ...evaluateTrackMatch(albumName, artistName, track.title, [track.artist?.name]),
+            })),
+            selectedId: matchingTrack?.id,
+            outcome: matchingTrack ? (matchingTrack.link ? 'matched (title may be a fallback)' : 'selected candidate has no URL') : searchResults.data.length ? 'no matching artist' : 'no results',
+        });
 
         if (!matchingTrack) {
             throw new Error('Track not found on Deezer');
@@ -99,6 +124,17 @@ const getDeezerData = async (
         albumName,
         artistName,
     );
+
+    logger.info('Deezer album search results', {
+        name: albumName, artistName,
+        selection: 'match title and artist; release date unavailable',
+        candidates: searchResults.data.map((album) => ({
+            id: album.id, name: album.title, artistName: album.artist?.name, url: album.link,
+            ...describeAlbumMatch(albumName, artistName, album.title, album.artist?.name, undefined, false),
+        })),
+        selectedId: matchingAlbum?.id,
+        outcome: matchingAlbum ? (matchingAlbum.link ? 'matched' : 'selected candidate has no URL') : searchResults.data.length ? 'no matching candidate or ambiguous variants' : 'no results',
+    });
 
     if (!matchingAlbum) {
         throw new Error('Album not found on Deezer');

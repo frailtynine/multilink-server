@@ -1,7 +1,9 @@
 import dotenv from "dotenv";
 import { Spotifly } from "@manhgdev/spotifyweb";
 import { getLogger } from "../logging/logger";
-import { findMatchingAlbum, normalizeText } from '../utils/albumMatching';
+import { findMatchingAlbum } from '../utils/albumMatching';
+import { describeAlbumMatch } from '../utils/albumMatchLogging';
+import { evaluateTrackMatch, findMatchingTrack } from '../utils/trackMatching';
 import {
     SpotifyAlbumData,
     SpotifyAlbumDetails,
@@ -142,9 +144,14 @@ export async function searchSpotifyAlbums(
     artistName: string,
     client: SpotifyClient = createSpotifyClient(),
 ): Promise<SpotifySearchAlbumItem[]> {
-    const searchResults = await client.searchAlbums(`${artistName} ${albumName}`, 10);
-
-    return searchResults.data.searchV2.albums.items;
+    logger.info('Searching Spotify catalog', { term: `${artistName} ${albumName}`, type: 'albums', limit: 10 });
+    try {
+        const searchResults = await client.searchAlbums(`${artistName} ${albumName}`, 10);
+        return searchResults.data.searchV2.albums.items;
+    } catch (error) {
+        logger.warn('Spotify catalog search failed', { term: `${artistName} ${albumName}`, type: 'albums' });
+        throw error;
+    }
 }
 
 export async function findSpotifyAlbumUrl(
@@ -153,6 +160,7 @@ export async function findSpotifyAlbumUrl(
     releaseDate?: string,
     client: SpotifyClient = createSpotifyClient(),
 ): Promise<string> {
+    logger.info('Finding Spotify item', { name: albumName, artistName, releaseDate, itemType: 'album' });
     const albums = await searchSpotifyAlbums(albumName, artistName, client);
     const matchingAlbum = findMatchingSpotifyAlbum(
         albums,
@@ -161,15 +169,23 @@ export async function findSpotifyAlbumUrl(
         releaseDate,
     );
 
+    logger.info('Spotify album search results', {
+        name: albumName, artistName, releaseDate,
+        selection: 'prefer title, artist and release year match; allow a strong edition variant with a different year',
+        candidates: albums.map(({ data }) => {
+            const candidateArtist = data.artists.items[0]?.profile.name;
+            const year = String(data.date.year);
+            const dateMatches = releaseDate ? releaseDate.slice(0, 4).length === 4 && year === releaseDate.slice(0, 4) : undefined;
+            return { id: data.uri, name: data.name, artistName: candidateArtist, releaseDate: year,
+                ...describeAlbumMatch(albumName, artistName, data.name, candidateArtist, dateMatches, Boolean(year)) };
+        }),
+        selectedId: matchingAlbum?.data.uri,
+        outcome: matchingAlbum ? 'matched' : albums.length ? 'no matching candidate or ambiguous variants' : 'no results',
+    });
+
     if (!matchingAlbum) {
         throw new Error('Album not found on Spotify');
     }
-    console.log('Found matching Spotify album', {
-        albumName: matchingAlbum.data.name,
-        artistName: matchingAlbum.data.artists.items[0]?.profile.name,
-        releaseDate: matchingAlbum.data.date.year,
-    });
-
     return getSpotifyAlbumUrlFromSearchResult(matchingAlbum);
 }
 
@@ -277,33 +293,10 @@ export function findMatchingSpotifyTrack(
     requestedTrackName: string,
     requestedArtistName: string,
 ): SpotifySearchTrackItem | undefined {
-    const normalizedRequestedTrackName = normalizeText(requestedTrackName);
-    const normalizedRequestedArtistName = normalizeText(requestedArtistName);
-
-    let bestMatch: SpotifySearchTrackItem | undefined;
-    let bestScore = Number.NEGATIVE_INFINITY;
-
-    for (const track of tracks) {
-        const trackData = track.item.data;
-        const normalizedTrackName = normalizeText(trackData.name);
-        const normalizedPrimaryArtistName = normalizeText(trackData.artists.items[0]?.profile.name ?? '');
-        let score = 0;
-
-        if (normalizedTrackName === normalizedRequestedTrackName) {
-            score += 4;
-        }
-
-        if (normalizedPrimaryArtistName === normalizedRequestedArtistName) {
-            score += 3;
-        }
-
-        if (score > bestScore) {
-            bestMatch = track;
-            bestScore = score;
-        }
-    }
-
-    return bestMatch;
+    return findMatchingTrack({ tracks, requestedTrackName, requestedArtistName,
+        getTrackName: (track) => track.item.data.name,
+        getArtistNames: (track) => track.item.data.artists.items.map((artist) => artist.profile.name),
+    });
 }
 
 export async function searchSpotifyTracks(
@@ -311,7 +304,13 @@ export async function searchSpotifyTracks(
     artistName: string,
     client: SpotifyClient = createSpotifyClient(),
 ): Promise<SpotifySearchTracksResponse> {
-    return client.searchTracks(`${artistName} ${trackName}`, 10);
+    logger.info('Searching Spotify catalog', { term: `${artistName} ${trackName}`, type: 'tracks', limit: 10 });
+    try {
+        return await client.searchTracks(`${artistName} ${trackName}`, 10);
+    } catch (error) {
+        logger.warn('Spotify catalog search failed', { term: `${artistName} ${trackName}`, type: 'tracks' });
+        throw error;
+    }
 }
 
 export async function findSpotifyTrackUrl(
@@ -319,9 +318,24 @@ export async function findSpotifyTrackUrl(
     artistName: string,
     client: SpotifyClient = createSpotifyClient(),
 ): Promise<string> {
+    logger.info('Finding Spotify item', { name: trackName, artistName, itemType: 'track' });
     const searchResults = await searchSpotifyTracks(trackName, artistName, client);
     const tracks = searchResults.data.searchV2.tracksV2.items;
     const matchingTrack = findMatchingSpotifyTrack(tracks, trackName, artistName);
+
+    logger.info('Spotify track search results', {
+        name: trackName, artistName,
+        selection: 'artist match required among credited artists; prefer exact normalized title, otherwise first artist match',
+        candidates: tracks.map((track) => {
+            const data = track.item.data;
+            const candidateArtists = data.artists.items.map((artist) => artist.profile.name);
+            const { titleMatches, artistMatches } = evaluateTrackMatch(trackName, artistName, data.name, candidateArtists);
+            return { id: data.uri, name: data.name, artistNames: candidateArtists, titleMatches, artistMatches,
+                score: artistMatches ? (titleMatches ? 7 : 3) : null };
+        }),
+        selectedId: matchingTrack?.item.data.uri,
+        outcome: matchingTrack ? 'matched (title may be a fallback)' : tracks.length ? 'no matching artist' : 'no results',
+    });
 
     if (!matchingTrack) {
         throw new Error('Track not found on Spotify');

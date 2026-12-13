@@ -91,7 +91,7 @@ function getConsoleMethod(level: LogLevel): (...data: unknown[]) => void {
 }
 
 function formatLogLine(entry: LogEntry): string {
-    const contextSuffix = entry.context ? ` - ${JSON.stringify(entry.context)}` : '';
+    const contextSuffix = entry.context ? ` - ${JSON.stringify(entry.context, null, 2)}` : '';
 
     return `${entry.timestamp} - ${entry.logger} - ${entry.level} - ${entry.message}${contextSuffix}`;
 }
