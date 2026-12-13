@@ -11,7 +11,7 @@ import getTidalUrl, {
 import { TidalSearchResponse } from '../../src/types/tidal';
 
 const tidalSearchResponse: TidalSearchResponse = {
-    data: {
+    data: [{
         relationships: {
             albums: {
                 data: [
@@ -30,7 +30,7 @@ const tidalSearchResponse: TidalSearchResponse = {
                 ],
             },
         },
-    },
+    }],
     included: [
         {
             id: 'artist-american-football',
@@ -127,6 +127,11 @@ test('extractTidalAlbums returns related albums in API order', () => {
     assert.deepEqual(albums[0].artistNames, ['American Football']);
 });
 
+test('empty search result collection does not select unrelated included resources', () => {
+    assert.deepEqual(extractTidalAlbums({ data: [], included: tidalSearchResponse.included }), []);
+    assert.deepEqual(extractTidalTracks({ data: [], included: tidalSearchResponse.included }), []);
+});
+
 test('findMatchingTidalAlbum returns undefined when artist does not match', () => {
     const matchingAlbum = findMatchingTidalAlbum(
         extractTidalAlbums(tidalSearchResponse),
@@ -178,6 +183,11 @@ test('findMatchingTidalAlbum matches the requested album by title and release da
     assert.equal(matchingAlbum?.id, '487367594');
 });
 
+test('findMatchingTidalAlbum uses shared edition matching', () => {
+    const album = { id: 'computer', type: 'albums' as const, artistNames: ['Test Artist'], attributes: { title: 'I Love My Computer (Deluxe)', releaseDate: '2024-01-05' } };
+    assert.equal(findMatchingTidalAlbum([album], 'I Love My Computer, All My Friends Are Inside It', 'Test Artist', '2024-01-01'), album);
+});
+
 test('getTidalAlbumUrl prefers the TIDAL_SHARING external link', () => {
     const matchingAlbum = findMatchingTidalAlbum(
         extractTidalAlbums(tidalSearchResponse),
@@ -193,6 +203,9 @@ test('getTidalUrl authenticates with Tidal and returns the matched album URL', a
     const originalFetch = globalThis.fetch;
     const originalClientId = process.env.TIDAL_CLIENT_ID;
     const originalClientSecret = process.env.TIDAL_CLIENT_SECRET;
+    const originalLog = console.log;
+    const lines: string[] = [];
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
 
     process.env.TIDAL_CLIENT_ID = 'tidal-client-id';
     process.env.TIDAL_CLIENT_SECRET = 'tidal-client-secret';
@@ -221,10 +234,12 @@ test('getTidalUrl authenticates with Tidal and returns the matched album URL', a
                 });
             }
 
-            assert.equal(
-                url,
-                'https://openapi.tidal.com/v2/searchResults/American%20Football%20American%20Football%20(LP4)?include=albums%2Cartists&countryCode=US&explicitFilter=INCLUDE',
-            );
+            const searchUrl = new URL(url);
+            assert.equal(searchUrl.pathname, '/v2/searchResults');
+            assert.equal(searchUrl.searchParams.get('filter[query]'), 'American Football American Football (LP4)');
+            assert.equal(searchUrl.searchParams.get('include'), 'albums,artists');
+            assert.equal(searchUrl.searchParams.get('countryCode'), 'US');
+            assert.equal(searchUrl.searchParams.get('explicitFilter'), 'INCLUDE');
             assert.deepEqual(init, {
                 method: 'GET',
                 headers: {
@@ -245,8 +260,16 @@ test('getTidalUrl authenticates with Tidal and returns the matched album URL', a
             await getTidalUrl('American Football (LP4)', 'American Football', '2026-05-01'),
             'https://tidal.com/browse/album/487367594',
         );
+        const line = lines.find((entry) => entry.includes('Tidal album search results'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.selectedId, '487367594');
+        assert.equal(context.candidates[0].releaseDateMatches, true);
+        assert.equal(context.candidates[1].titleMatches, false);
+        assert.equal(lines.join('\n').includes('tidal-access-token'), false);
+        assert.equal(lines.join('\n').includes('tidal-client-secret'), false);
     } finally {
         globalThis.fetch = originalFetch;
+        console.log = originalLog;
 
         if (originalClientId === undefined) {
             delete process.env.TIDAL_CLIENT_ID;
@@ -262,8 +285,36 @@ test('getTidalUrl authenticates with Tidal and returns the matched album URL', a
     }
 });
 
+test('Tidal search encodes query characters and logs the error response', async () => {
+    const originalFetch = globalThis.fetch;
+    const originalId = process.env.TIDAL_CLIENT_ID;
+    const originalSecret = process.env.TIDAL_CLIENT_SECRET;
+    const originalWarn = console.warn;
+    const lines: string[] = [];
+    process.env.TIDAL_CLIENT_ID = 'id';
+    process.env.TIDAL_CLIENT_SECRET = 'secret';
+    console.warn = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+        globalThis.fetch = async (input): Promise<Response> => {
+            if (String(input) === 'https://auth.tidal.com/v1/oauth2/token') {
+                return new Response(JSON.stringify({ access_token: 'token' }), { status: 200 });
+            }
+            const url = new URL(String(input));
+            assert.equal(url.searchParams.get('filter[query]'), 'Дельфин ЗЛА & НЕТ?');
+            return new Response('{"errors":[{"detail":"invalid query"}]}', { status: 400 });
+        };
+        await assert.rejects(getTidalUrl('ЗЛА & НЕТ?', 'Дельфин'), /Tidal search failed: 400/);
+        assert.ok(lines.some((line) => line.includes('invalid query')));
+    } finally {
+        globalThis.fetch = originalFetch;
+        console.warn = originalWarn;
+        if (originalId === undefined) delete process.env.TIDAL_CLIENT_ID; else process.env.TIDAL_CLIENT_ID = originalId;
+        if (originalSecret === undefined) delete process.env.TIDAL_CLIENT_SECRET; else process.env.TIDAL_CLIENT_SECRET = originalSecret;
+    }
+});
+
 const tidalTrackSearchResponse: TidalSearchResponse = {
-    data: {
+    data: [{
         relationships: {
             tracks: {
                 data: [
@@ -272,11 +323,13 @@ const tidalTrackSearchResponse: TidalSearchResponse = {
                 ],
             },
         },
-    },
+    }],
     included: [
+        { id: 'track-artist', type: 'artists', attributes: { name: 'American Football' } },
         {
             id: 'track-200',
             type: 'tracks',
+            relationships: { artists: { data: [{ id: 'track-artist', type: 'artists' }] } },
             attributes: {
                 title: 'Never Meant',
                 releaseDate: '1999-05-26',
@@ -291,6 +344,7 @@ const tidalTrackSearchResponse: TidalSearchResponse = {
         {
             id: 'track-100',
             type: 'tracks',
+            relationships: { artists: { data: [{ id: 'track-artist', type: 'artists' }] } },
             attributes: {
                 title: 'The Summer Ends',
                 releaseDate: '1999-05-26',
@@ -316,9 +370,18 @@ test('findMatchingTidalTrack matches the requested track by title', () => {
     const matchingTrack = findMatchingTidalTrack(
         extractTidalTracks(tidalTrackSearchResponse),
         'Never Meant',
+        'American Football',
     );
 
     assert.equal(matchingTrack?.id, 'track-200');
+});
+
+test('findMatchingTidalTrack requires a related artist, not an unrelated included artist', () => {
+    const tracks = extractTidalTracks(tidalTrackSearchResponse);
+    assert.equal(findMatchingTidalTrack(tracks, 'Never Meant', 'Someone Else'), undefined);
+    const unrelated = { ...tidalTrackSearchResponse, included: tidalTrackSearchResponse.included?.map((resource) => resource.id === 'track-200' ? { ...resource, relationships: { artists: { data: [{ id: 'missing', type: 'artists' }] } } } : resource) };
+    const track = extractTidalTracks(unrelated).find((candidate) => candidate.id === 'track-200')!;
+    assert.equal(findMatchingTidalTrack([track], 'Never Meant', 'American Football'), undefined);
 });
 
 test('getTidalTrackUrl prefers the TIDAL_SHARING external link', () => {
@@ -331,6 +394,9 @@ test('getTidalUrl with itemType=track authenticates and returns the matched trac
     const originalFetch = globalThis.fetch;
     const originalClientId = process.env.TIDAL_CLIENT_ID;
     const originalClientSecret = process.env.TIDAL_CLIENT_SECRET;
+    const originalLog = console.log;
+    const lines: string[] = [];
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
 
     process.env.TIDAL_CLIENT_ID = 'tidal-client-id';
     process.env.TIDAL_CLIENT_SECRET = 'tidal-client-secret';
@@ -346,7 +412,12 @@ test('getTidalUrl with itemType=track authenticates and returns the matched trac
                 });
             }
 
-            assert.ok(url.includes('include=tracks'), 'Expected include=tracks in URL');
+            const searchUrl = new URL(url);
+            assert.equal(searchUrl.pathname, '/v2/searchResults');
+            assert.equal(searchUrl.searchParams.get('filter[query]'), 'American Football Never Meant');
+            assert.equal(searchUrl.searchParams.get('include'), 'tracks,tracks.artists');
+            assert.equal(searchUrl.searchParams.get('countryCode'), 'US');
+            assert.equal(searchUrl.searchParams.get('explicitFilter'), 'INCLUDE');
 
             return new Response(JSON.stringify(tidalTrackSearchResponse), {
                 status: 200,
@@ -358,8 +429,15 @@ test('getTidalUrl with itemType=track authenticates and returns the matched trac
             await getTidalUrl('Never Meant', 'American Football', undefined, 'track'),
             'https://tidal.com/browse/track/track-200',
         );
+        const line = lines.find((entry) => entry.includes('Tidal track search results'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.selectedId, 'track-200');
+        assert.equal(context.candidates[0].titleMatches, false);
+        assert.match(context.selection, /artist match required/);
+        assert.equal(context.candidates[1].artistMatches, true);
     } finally {
         globalThis.fetch = originalFetch;
+        console.log = originalLog;
 
         if (originalClientId === undefined) {
             delete process.env.TIDAL_CLIENT_ID;

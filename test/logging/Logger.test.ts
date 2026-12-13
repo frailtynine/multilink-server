@@ -40,6 +40,25 @@ test('logger respects configured log level', async () => {
     }
 });
 
+test('logger formats nested console context on readable indented lines', () => {
+    const originalLog = console.log;
+    const messages: string[] = [];
+    console.log = (message?: unknown) => { messages.push(String(message)); };
+    try {
+        setupLogging({ level: LogLevel.INFO });
+        const context = { candidates: [{ name: 'Song', artistMatches: false }], outcome: 'no matching artist' };
+        getLogger('test').info('search results', context);
+        getLogger('test').info('no context');
+
+        assert.match(messages[0], /search results - \{\n  "candidates": \[\n    \{/);
+        assert.deepEqual(JSON.parse(messages[0].slice(messages[0].indexOf(' - {') + 3)), context);
+        assert.doesNotMatch(messages[1], /\n/);
+    } finally {
+        console.log = originalLog;
+        setupLogging({ level: LogLevel.INFO });
+    }
+});
+
 test('logger pushes to Loki when configured', async () => {
     const originalFetch = globalThis.fetch;
     const originalLog = console.log;
@@ -80,10 +99,12 @@ test('logger pushes to Loki when configured', async () => {
             }>;
         };
         const [, serializedEntry] = parsedBody.streams[0].values[0];
-        const parsedEntry = JSON.parse(serializedEntry) as { message: string };
+        const parsedEntry = JSON.parse(serializedEntry) as { message: string; context: { scope: string } };
 
         assert.equal(parsedBody.streams[0].stream.application, 'multilink-server');
         assert.equal(parsedEntry.message, 'hello loki');
+        assert.deepEqual(parsedEntry.context, { scope: 'unit-test' });
+        assert.equal(serializedEntry.includes('\n'), false);
     } finally {
         globalThis.fetch = originalFetch;
         console.log = originalLog;

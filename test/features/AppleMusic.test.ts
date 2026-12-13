@@ -62,6 +62,71 @@ test('findMatchingAppleMusicAlbum returns the album with the matching Spotify re
     assert.deepEqual(matchingAlbum, appleMusicAlbums[1]);
 });
 
+const computerAlbum: AppleMusicAlbumResult = {
+    id: 'computer-deluxe',
+    type: 'albums',
+    href: '/v1/catalog/us/albums/computer-deluxe',
+    attributes: {
+        name: 'I Love My Computer (Deluxe)',
+        artistName: 'Test Artist',
+        releaseDate: '2024-01-05',
+        url: 'https://music.apple.com/us/album/computer-deluxe',
+    },
+};
+const computerTitle = 'I Love My Computer, All My Friends Are Inside It';
+
+test('findMatchingAppleMusicAlbum matches a shortened deluxe title within seven days', () => {
+    assert.equal(findMatchingAppleMusicAlbum([computerAlbum], computerTitle, 'Test Artist', '2024-01-01'), computerAlbum);
+});
+
+test('findMatchingAppleMusicAlbum prefers a date match over a closer title with a different date', () => {
+    const closer = { ...computerAlbum, id: 'closer', attributes: { ...computerAlbum.attributes, name: computerTitle, releaseDate: '2023-01-01' } };
+    assert.equal(findMatchingAppleMusicAlbum([closer, computerAlbum], computerTitle, 'Test Artist', '2024-01-01'), computerAlbum);
+});
+
+test('findMatchingAppleMusicAlbum permits a different date for a clear deluxe edition', () => {
+    assert.equal(findMatchingAppleMusicAlbum([computerAlbum], computerTitle, 'Test Artist', '2023-01-01'), computerAlbum);
+});
+
+test('findMatchingAppleMusicAlbum rejects a fuzzy title when the artist differs', () => {
+    assert.equal(findMatchingAppleMusicAlbum([computerAlbum], computerTitle, 'Other Artist', '2024-01-01'), undefined);
+});
+
+test('findMatchingAppleMusicAlbum rejects a fuzzy title with a different date when it is not an edition', () => {
+    const album = { ...computerAlbum, attributes: { ...computerAlbum.attributes, name: 'I Love My Computer' } };
+    assert.equal(findMatchingAppleMusicAlbum([album], computerTitle, 'Test Artist', '2023-01-01'), undefined);
+});
+
+test('findMatchingAppleMusicAlbum rejects a short shared title', () => {
+    const album = { ...computerAlbum, attributes: { ...computerAlbum.attributes, name: 'I Love (Deluxe)' } };
+    assert.equal(findMatchingAppleMusicAlbum([album], computerTitle, 'Test Artist', '2024-01-01'), undefined);
+});
+
+test('findMatchingAppleMusicAlbum does not choose between equally plausible fuzzy matches', () => {
+    const other = { ...computerAlbum, id: 'other' };
+    assert.equal(findMatchingAppleMusicAlbum([computerAlbum, other], computerTitle, 'Test Artist', '2024-01-01'), undefined);
+});
+
+test('AppleMusicFinder finds an album with a Cyrillic title', async () => {
+    const album: AppleMusicAlbumResult = {
+        id: '6832565560',
+        type: 'albums',
+        href: '/v1/catalog/us/albums/6832565560',
+        attributes: {
+            name: 'ЗЛА НЕТ',
+            artistName: 'Dolphin',
+            releaseDate: '2026-11-19',
+            url: 'https://music.apple.com/us/album/6832565560',
+        },
+    };
+    const client = {
+        async init() {},
+        Search: { async search() { return { results: { albums: { data: [album] } } }; } },
+    };
+
+    assert.equal(await AppleMusicFinder('ЗЛА НЕТ', 'Dolphin', '2026-11-19', client), album.attributes.url);
+});
+
 test('findMatchingAppleMusicAlbum matches within seven days of requested release date', () => {
     const matchingAlbum = findMatchingAppleMusicAlbum(
         [
@@ -178,6 +243,39 @@ test('AppleMusicFinder returns the matched album url from search results', async
     );
 });
 
+test('AppleMusicFinder matches the title and artist when no release date is supplied', async () => {
+    const client = { async init() {}, Search: { async search() { return appleMusicSearchResponse; } } };
+    assert.equal(
+        await AppleMusicFinder('American Football (LP4)', 'American Football', undefined, client),
+        appleMusicAlbums[1].attributes.url,
+    );
+});
+
+test('AppleMusicFinder logs candidates and release date mismatch when no album matches', async () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+        const fakeClient = {
+            async init() {},
+            Search: { async search() { return appleMusicSearchResponse; } },
+        };
+        await assert.rejects(
+            AppleMusicFinder('American Football (LP4)', 'American Football', '2026-05-20', fakeClient),
+            /Album not found on Apple Music/,
+        );
+        const line = lines.find((entry) => entry.includes('Apple Music album search results'));
+        assert.ok(line);
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.outcome, 'no matching candidate');
+        assert.equal(context.candidates[1].titleMatches, true);
+        assert.equal(context.candidates[1].artistMatches, true);
+        assert.equal(context.candidates[1].releaseDateMatches, false);
+    } finally {
+        console.log = originalLog;
+    }
+});
+
 const appleMusicSongs: AppleMusicSongResult[] = [
     {
         id: 'song-first',
@@ -218,16 +316,38 @@ test('extractAppleMusicSongs returns songs from search results', () => {
     assert.deepEqual(extractAppleMusicSongs(appleMusicSongsSearchResponse), appleMusicSongs);
 });
 
-test('findMatchingAppleMusicSong returns first song when no release date provided', () => {
-    const matchingSong = findMatchingAppleMusicSong(appleMusicSongs);
+test('findMatchingAppleMusicSong matches title and artist when no release date is provided', () => {
+    const matchingSong = findMatchingAppleMusicSong(appleMusicSongs, 'Never Meant', 'American Football');
 
     assert.deepEqual(matchingSong, appleMusicSongs[0]);
 });
 
 test('findMatchingAppleMusicSong returns song within seven days of release date', () => {
-    const matchingSong = findMatchingAppleMusicSong(appleMusicSongs, '1999-05-26');
+    const matchingSong = findMatchingAppleMusicSong(appleMusicSongs, 'Never Meant', 'American Football', '1999-05-26');
 
     assert.deepEqual(matchingSong, appleMusicSongs[0]);
+});
+
+test('findMatchingAppleMusicSong rejects the same title by a different artist, including the reported @ case', () => {
+    const wrongArtist = { ...appleMusicSongs[0], attributes: { ...appleMusicSongs[0].attributes, name: 'Love In The Dark', artistName: 'Jessie Reyez' } };
+    assert.equal(findMatchingAppleMusicSong([wrongArtist], 'Love In The Dark', '@', '2026-10-16'), undefined);
+});
+
+test('AppleMusicFinder does not return a song by a different artist', async () => {
+    const wrongArtist = { ...appleMusicSongs[0], attributes: { ...appleMusicSongs[0].attributes, name: 'Love In The Dark', artistName: 'Jessie Reyez' } };
+    const client = { async init() {}, Search: { async search() { return { results: { songs: { data: [wrongArtist] } } }; } } };
+    await assert.rejects(AppleMusicFinder('Love In The Dark', '@', '2026-10-16', client, 'track'), /Song not found on Apple Music/);
+});
+
+test('AppleMusicFinder accepts an @ artist when the catalog search returns the actual song', async () => {
+    const song = { ...appleMusicSongs[0], attributes: { ...appleMusicSongs[0].attributes, name: 'Love In The Dark', artistName: '@', releaseDate: '2026-10-16' } };
+    const client = { async init() {}, Search: { async search() { return { results: { songs: { data: [song] } } }; } } };
+    assert.equal(await AppleMusicFinder('Love In The Dark', '@', '2026-10-16', client, 'track'), song.attributes.url);
+});
+
+test('findMatchingAppleMusicSong prefers title before date among matching artists', () => {
+    const exact = { ...appleMusicSongs[0], attributes: { ...appleMusicSongs[0].attributes, releaseDate: '2000-01-01' } };
+    assert.equal(findMatchingAppleMusicSong([appleMusicSongs[1], exact], 'Never Meant', 'American Football', '1999-05-26'), exact);
 });
 
 test('searchAppleMusic uses ResourceType.Songs when searching for tracks', async () => {

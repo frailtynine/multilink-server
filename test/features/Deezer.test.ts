@@ -103,6 +103,11 @@ test('findMatchingDeezerAlbum matches the requested album by title and artist', 
     assert.equal(matchingAlbum?.id, 933527471);
 });
 
+test('findMatchingDeezerAlbum uses shared edition matching without release dates', () => {
+    const album = { id: 1, title: 'I Love My Computer (Deluxe)', link: 'https://deezer.com/album/1', artist: { name: 'Test Artist' } };
+    assert.equal(findMatchingDeezerAlbum([album], 'I Love My Computer, All My Friends Are Inside It', 'Test Artist'), album);
+});
+
 test('getDeezerAlbumUrl returns the Deezer album link', () => {
     assert.equal(
         getDeezerAlbumUrl(deezerSearchResponse.data[0]),
@@ -131,6 +136,22 @@ test('getDeezerData returns the matched Deezer album URL', async () => {
     assert.equal(deezerUrl, 'https://www.deezer.com/album/933527471');
 });
 
+test('Deezer logs album candidates and the selection', async () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+        await getDeezerData('American Football (LP4)', 'American Football', 'album', createMockDeezerClient(deezerSearchResponse));
+        const line = lines.find((entry) => entry.includes('Deezer album search results'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.selectedId, 933527471);
+        assert.equal(context.candidates[1].titleMatches, false);
+        assert.equal(context.candidates[0].releaseDateMatches, null);
+    } finally {
+        console.log = originalLog;
+    }
+});
+
 test('findMatchingDeezerTrack matches the requested track by title and artist', () => {
     const matchingTrack = findMatchingDeezerTrack(
         deezerTrackSearchResponse.data,
@@ -139,6 +160,19 @@ test('findMatchingDeezerTrack matches the requested track by title and artist', 
     );
 
     assert.equal(matchingTrack?.id, 111111111);
+});
+
+test('findMatchingDeezerTrack rejects title matches with the wrong artist', () => {
+    assert.equal(findMatchingDeezerTrack([deezerTrackSearchResponse.data[1]], 'Never Meant', 'American Football'), undefined);
+});
+
+test('Deezer track lookup rejects a search result with the wrong artist', async () => {
+    const client: DeezerClient = { search: {
+        builder() { throw new Error('not implemented'); },
+        async album() { throw new Error('not implemented'); },
+        async track() { return { data: [deezerTrackSearchResponse.data[1]] }; },
+    } };
+    await assert.rejects(getDeezerData('Never Meant', 'American Football', 'track', client), /Track not found on Deezer/);
 });
 
 test('getDeezerTrackUrl returns the Deezer track link', () => {
@@ -201,4 +235,26 @@ test('getDeezerData with itemType=track returns the matched Deezer track URL', a
     );
 
     assert.equal(deezerUrl, 'https://www.deezer.com/track/111111111');
+});
+
+test('Deezer logs track matching and selection', async () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    const client: DeezerClient = {
+        search: {
+            builder() { throw new Error('not implemented'); },
+            async album() { throw new Error('not implemented'); },
+            async track() { return deezerTrackSearchResponse; },
+        },
+    };
+    try {
+        await getDeezerData('Never Meant', 'American Football', 'track', client);
+        const line = lines.find((entry) => entry.includes('Deezer track search results'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.selectedId, 111111111);
+        assert.equal(context.candidates[1].artistMatches, false);
+    } finally {
+        console.log = originalLog;
+    }
 });

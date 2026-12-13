@@ -4,7 +4,9 @@ Every single music multilink service went down because Spotify changed their API
 
 ## What this service does
 
-Multilink Server is a Node.js/TypeScript API that takes a Spotify or Bandcamp album URL and returns matching links for other music platforms. The API is documented at `/docs`, and the generated OpenAPI document is available at `/openapi.json`.
+Multilink Server is a Node.js/TypeScript API that takes a Spotify, Bandcamp, Apple Music, Deezer, or Tidal album or track URL and returns matching links for other music platforms. The API is documented at `/docs`, and the generated OpenAPI document is available at `/openapi.json`.
+
+Deezer and Tidal inputs support standard album and track URLs, such as `https://www.deezer.com/album/123` and `https://tidal.com/browse/track/123`. Shortened share links are not supported. Tidal input lookups use the configured developer credentials and the US catalog.
 
 ## Deployment requirements
 
@@ -69,6 +71,10 @@ Create a `.env` file on the deployment host with the values your runtime needs:
 
 Do not commit production secrets to the repository.
 
+### Tidal developer credentials
+
+Tidal lookups require a developer application and its client ID and client secret. Create an application in the [Tidal Developer Portal](https://developer.tidal.com/) and set `TIDAL_CLIENT_ID` and `TIDAL_CLIENT_SECRET` in `.env`. The server uses these credentials to obtain an access token automatically; you do not need to configure a separate Tidal token.
+
 ### Apple Music key file in Docker
 
 Both `docker-compose.yml` and `docker-compose.prod.yml` mount the Apple key file automatically using `APPLE_DEV_KEY_ID`:
@@ -104,3 +110,17 @@ docker-compose -f docker-compose.prod.yml up -d
 - `GET /openapi.json` should return HTTP 200
 - `GET /docs` should load the Swagger UI
 - Protected endpoints must receive the `Authorization` header with `API_TOKEN` or `Bearer <API_TOKEN>`
+
+### Live tests with Postman
+
+1. Fill in the 20 URL variables in `postman/Multilink.live.postman_environment.json` with real links for each service. Use a track URL for each `*_track_url`, an album URL for `*_album_url`, and a deluxe-edition album URL for `*_deluxe_url`. Each `*_non_latin_url` can be a track or album whose title or artist contains non-Latin letters. Use standard, not shortened, Deezer and Tidal URLs.
+2. Optionally set a case's `*_expected_links_json` variable to a JSON object of exact response links, for example `{"appleMusicUrl":"https://music.apple.com/us/album/example/123"}`. This checks that the expected platform link was returned, including for deluxe-edition matches.
+3. Install the [Postman CLI](https://learning.postman.com/docs/postman-cli/postman-cli-installation/), start the server on `localhost:3000`, and run `npm run test:live`. The runner reads `API_TOKEN` from the project's `.env`, targets `http://localhost:3000`, and removes its temporary environment file after the run. Keep the token out of the committed Postman environment file. Postman CLI options can be passed after `--`, for example `npm run test:live -- -i Spotify`.
+
+Alternatively, import the collection and environment JSON files into the Postman app and select **Multilink Server - Live**. The app cannot read the project's `.env` directly, so set `api_token` in the Postman environment manually for app runs. Unconfigured cases are skipped before they are sent. Live requests can trigger real calls to external music services.
+
+The tests check the HTTP response, metadata, item type, source link, and (for non-Latin cases) the presence of non-Latin letters. Cross-service links are only checked when expected links are configured; otherwise inspect those links and the server logs. Tidal and Apple Music require their developer credentials on the server.
+
+To reject a known incorrect match, add a `*_forbidden_links_json` environment variable for the case with a JSON object mapping response fields to URLs that must not be returned. For example, `spotify_track_forbidden_links_json` rejects a known unrelated Apple Music track.
+
+For known missing matches, `*_expected_missing_fields_json` can list response fields expected to be absent. The Spotify track case currently expects no Apple Music link: the song by `@` exists, but the catalog search did not return it among the first ten results. Revisit this expectation if the search results change.

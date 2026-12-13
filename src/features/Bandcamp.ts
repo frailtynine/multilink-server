@@ -1,5 +1,8 @@
 import bcfetch, { Album, Track } from 'bandcamp-fetch';
 import { ItemType} from '../types/api';
+import { getLogger } from '../logging/logger';
+
+const logger = getLogger('bandcamp');
 
 export interface BandcampAlbumDetails {
     albumName: string;
@@ -87,6 +90,7 @@ export function getBandcampAlbumDetails(album: Album): BandcampAlbumDetails {
 export async function getBandcampAlbumData(
     bandcampUrl: string,
 ): Promise<Album> {
+    logger.info('Looking up Bandcamp album', { url: bandcampUrl });
     return bcfetch.album.getInfo({
         albumUrl: parseBandcampAlbumUrl(bandcampUrl),
     });
@@ -109,7 +113,9 @@ export function composeBandcampSearchUrl(artistName: string, albumName: string, 
         item_type: itemType === 'album' ? 'a' : 't',
     });
 
-    return `https://bandcamp.com/search?${searchParams.toString()}`;
+    const url = `https://bandcamp.com/search?${searchParams.toString()}`;
+    logger.info('Created Bandcamp search link', { name: albumName, artistName, itemType, query: searchParams.get('q'), url, selection: 'search link only; no candidate is selected' });
+    return url;
 }
 
 export interface BandcampTrackDetails {
@@ -144,6 +150,7 @@ export function getBandcampTrackDetails(track: Track): BandcampTrackDetails {
 export async function getBandcampTrackDetailsFromUrl(
     bandcampUrl: string,
 ): Promise<BandcampTrackDetails> {
+    logger.info('Looking up Bandcamp track', { url: bandcampUrl });
     const track = await bcfetch.track.getInfo({
         trackUrl: parseBandcampUrl(bandcampUrl),
     });

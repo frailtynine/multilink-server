@@ -5,9 +5,12 @@ import {
     AppleMusicSearchResultContainer,
     AppleMusicSongResult,
 } from '../../types/appleMusic';
-import { findMatchingAlbum } from '../../utils/albumMatching';
+import { evaluateAlbumVariant, findMatchingAlbum, normalizeText } from '../../utils/albumMatching';
 import { releaseDatesMatch } from '../../utils/releaseDate';
+import { getLogger } from '../../logging/logger';
+import { evaluateTrackMatch, findMatchingTrack } from '../../utils/trackMatching';
 
+const logger = getLogger('apple-music');
 
 export interface AppleMusicClient {
     init(): Promise<void>;
@@ -64,6 +67,8 @@ class AppleMusicApiClient implements AppleMusicClient {
             url.searchParams.set('types', options.types.join(','));
             url.searchParams.set('limit', String(options.limit));
 
+            logger.info('Searching Apple Music catalog', { storefront: this.region, ...options });
+
             const response = await fetch(url, {
                 headers: {
                     Authorization: `Bearer ${this.developerToken}`,
@@ -72,6 +77,7 @@ class AppleMusicApiClient implements AppleMusicClient {
 
             if (!response.ok) {
                 const body = await response.text();
+                logger.warn('Apple Music catalog search failed', { storefront: this.region, status: response.status, body });
                 throw new Error(`Apple Music search failed (${response.status}): ${body}`);
             }
 
@@ -96,7 +102,7 @@ export function findMatchingAppleMusicAlbum(
     results: AppleMusicAlbumResult[],
     requestedAlbumName: string,
     requestedArtistName: string,
-    spotifyReleaseDate: string,
+    spotifyReleaseDate?: string,
 ): AppleMusicAlbumResult | undefined {
     return findMatchingAlbum({
         albums: results,
@@ -118,6 +124,9 @@ export async function searchAppleMusic(
 ): Promise<AppleMusicSearchResponse> {
     await client.init();
 
+    // The catalog search for "@ Love In The Dark" has returned ten unrelated
+    // songs even though the track exists. Until search finds it, report no match
+    // rather than relaxing the artist check; this is not a blanket ban on "@".
     return client.Search.search({ term: `${artistName} ${name}`, types: [type], limit: 10 });
 }
 
@@ -131,19 +140,16 @@ export function extractAppleMusicSongs(
 
 export function findMatchingAppleMusicSong(
     results: AppleMusicSongResult[],
+    requestedTrackName: string,
+    requestedArtistName: string,
     spotifyReleaseDate?: string,
 ): AppleMusicSongResult | undefined {
-    if (!spotifyReleaseDate) {
-        return results[0];
-    }
-
-    const matchingSong = results.find((song) => {
-        const releaseDate = song.attributes.releaseDate;
-
-        return releaseDate !== undefined && releaseDatesMatch(spotifyReleaseDate, releaseDate);
+    return findMatchingTrack({
+        tracks: results, requestedTrackName, requestedArtistName, requestedReleaseDate: spotifyReleaseDate,
+        getTrackName: (song) => song.attributes.name,
+        getArtistNames: (song) => [song.attributes.artistName],
+        getReleaseDate: (song) => song.attributes.releaseDate,
     });
-
-    return matchingSong ?? results[0];
 }
 
 const AppleMusicFinder = async (
@@ -153,9 +159,20 @@ const AppleMusicFinder = async (
     client?: AppleMusicClient,
     itemType: 'album' | 'track' = 'album',
 ): Promise<string> => {
+    logger.info('Finding Apple Music item', { name, artistName, releaseDate, itemType });
     if (itemType === 'track') {
         const response = await searchAppleMusic(artistName, name, ResourceType.Songs, client);
-        const url = findMatchingAppleMusicSong(extractAppleMusicSongs(response), releaseDate)?.attributes.url;
+        const songs = extractAppleMusicSongs(response);
+        const matchingSong = findMatchingAppleMusicSong(songs, name, artistName, releaseDate);
+        logger.info('Apple Music song search results', {
+            name, artistName, releaseDate,
+            candidates: songs.map(({ id, attributes }) => ({ id, ...attributes,
+                ...evaluateTrackMatch(name, artistName, attributes.name, [attributes.artistName], releaseDate, attributes.releaseDate) })),
+            selection: 'artist match required; prefer exact title then release date, otherwise first artist match',
+            selectedId: matchingSong?.id,
+            outcome: matchingSong ? (matchingSong.attributes.url ? 'matched (title may be a fallback)' : 'selected candidate has no URL') : songs.length ? 'no matching artist' : 'no results',
+        });
+        const url = matchingSong?.attributes.url;
 
         if (!url) {
             throw new Error('Song not found on Apple Music');
@@ -165,9 +182,31 @@ const AppleMusicFinder = async (
     }
     const response = await searchAppleMusic(artistName, name, ResourceType.Albums, client);
     const albums = extractAppleMusicAlbums(response);
-    const matchingAlbum = releaseDate
-        ? findMatchingAppleMusicAlbum(albums, name, artistName, releaseDate)
-        : albums[0];
+    const matchingAlbum = findMatchingAppleMusicAlbum(albums, name, artistName, releaseDate);
+    const textMatches = (first: string, second: string): boolean => {
+        const a = normalizeText(first);
+        const b = normalizeText(second);
+        return Boolean(a && b && (a.includes(b) || b.includes(a)));
+    };
+    logger.info('Apple Music album search results', {
+        name, artistName, releaseDate,
+        selection: releaseDate ? 'prefer title, artist and release date match; allow a strong edition variant with a different date' : 'match title and artist; release date unavailable',
+        candidates: albums.map((album) => ({
+            id: album.id,
+            name: album.attributes.name,
+            artistName: album.attributes.artistName,
+            releaseDate: album.attributes.releaseDate,
+            url: album.attributes.url,
+            titleMatches: Boolean(album.attributes.name && textMatches(album.attributes.name, name)),
+            artistMatches: Boolean(album.attributes.artistName && (!normalizeText(artistName) || textMatches(album.attributes.artistName, artistName))),
+            releaseDateMatches: releaseDate ? Boolean(album.attributes.releaseDate && releaseDatesMatch(releaseDate, album.attributes.releaseDate)) : null,
+            variant: evaluateAlbumVariant(name, album.attributes.name ?? '', artistName, album.attributes.artistName,
+                releaseDate ? Boolean(album.attributes.releaseDate && releaseDatesMatch(releaseDate, album.attributes.releaseDate)) : undefined,
+                Boolean(album.attributes.releaseDate)),
+        })),
+        selectedId: matchingAlbum?.id,
+        outcome: !matchingAlbum ? (albums.length ? 'no matching candidate' : 'no results') : !matchingAlbum.attributes.url ? 'selected candidate has no URL' : 'matched',
+    });
     const url = matchingAlbum?.attributes.url;
 
     if (!url) {

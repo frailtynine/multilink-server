@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-tests/**/*.test.js",
+    "test:live": "node postman/run-live.cjs",
     "clean": "rm -rf dist dist-tests src/generated",
     "dev": "npm run tsoa:generate && nodemon --watch src --watch tsoa.json --ext ts,json --exec ts-node src/index.ts",
     "tsoa:generate": "tsoa spec-and-routes",

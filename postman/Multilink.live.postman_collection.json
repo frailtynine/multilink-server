@@ -1,0 +1,117 @@
+{
+  "info": {
+    "name": "Multilink Server - Live tests",
+    "description": "Live album and track inputs for all five services. Import the companion environment and fill in its URL variables before running. Missing URLs fail the corresponding request. A successful response does not guarantee every other service has a matching release; inspect returned links and server logs for match quality.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{api_token}}", "type": "string" }]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "const [service, scenario] = pm.info.requestName.split(' | ');",
+          "const key = service.toLowerCase().replace(/ /g, '_') + '_' + scenario.toLowerCase().replace(/[- ]/g, '_') + '_url';",
+          "const value = (pm.environment.get(key) || '').trim();",
+          "const reject = message => { pm.test('Live test configuration', () => { throw new Error(message); }); pm.execution.skipRequest(); };",
+          "if (!value) reject('Set ' + key + ' to a real input URL before running this request.');",
+          "else if (!/^https?:\\/\\//i.test(value)) reject(key + ' must contain a complete HTTP(S) URL.');",
+          "else if (!pm.environment.get('base_url') || !pm.environment.get('api_token')) reject('Set base_url and api_token in the active environment.');",
+          "else pm.variables.set('encoded_input_url', encodeURIComponent(value));"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "const [service, scenario] = pm.info.requestName.split(' | ');",
+          "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+          "let data;",
+          "try { data = pm.response.json(); } catch (_) { pm.test('Response is JSON', () => { throw new Error('Response is not JSON'); }); }",
+          "if (data && pm.response.code === 200) {",
+          "  pm.test('Response contains a title and artist', () => { pm.expect(data.albumName).to.be.a('string').and.not.empty; pm.expect(data.artistName).to.be.a('string').and.not.empty; });",
+          "  pm.test('Response has an item type and image field', () => { pm.expect(data.itemType).to.be.oneOf(['album', 'track']); pm.expect(data.imageUrl).to.be.a('string'); });",
+          "  if (scenario !== 'Non-Latin') pm.test('Expected item type', () => pm.expect(data.itemType).to.equal(scenario === 'Track' ? 'track' : 'album'));",
+          "  if (scenario === 'Non-Latin') pm.test('Title or artist includes non-Latin letters', () => { const text = String(data.albumName || '') + ' ' + String(data.artistName || ''); pm.expect(Array.from(text).some(ch => /\\p{L}/u.test(ch) && !/\\p{Script=Latin}/u.test(ch))).to.equal(true); });",
+          "  const sourceField = { Spotify: 'spotifyUrl', Bandcamp: 'bandcampUrl', 'Apple Music': 'appleMusicUrl', Deezer: 'deezerUrl', Tidal: 'tidalUrl' }[service];",
+          "  pm.test('Source service link is present', () => pm.expect(data[sourceField]).to.be.a('string').and.not.empty);",
+          "  const expectationKey = service.toLowerCase().replace(/ /g, '_') + '_' + scenario.toLowerCase().replace(/[- ]/g, '_') + '_expected_links_json';",
+          "  const expectations = (pm.environment.get(expectationKey) || '').trim();",
+          "  if (expectations) {",
+          "    let expected;",
+          "    pm.test('Expected links configuration is valid', () => { expected = JSON.parse(expectations); pm.expect(expected).to.be.an('object').and.not.an('array'); });",
+          "    if (expected && typeof expected === 'object' && !Array.isArray(expected)) Object.entries(expected).forEach(([field, url]) => pm.test('Expected link: ' + field, () => { pm.expect(['spotifyUrl', 'bandcampUrl', 'appleMusicUrl', 'deezerUrl', 'tidalUrl']).to.include(field); pm.expect(url).to.be.a('string').and.not.empty; pm.expect(data[field], field).to.equal(url); }));",
+          "  }",
+          "  const missingKey = service.toLowerCase().replace(/ /g, '_') + '_' + scenario.toLowerCase().replace(/[- ]/g, '_') + '_expected_missing_fields_json';",
+          "  const missingFields = (pm.environment.get(missingKey) || '').trim();",
+          "  if (missingFields) {",
+          "    let missing;",
+          "    pm.test('Expected missing links configuration is valid', () => { missing = JSON.parse(missingFields); pm.expect(missing).to.be.an('array'); });",
+          "    if (Array.isArray(missing)) missing.forEach(field => pm.test('Expected missing link: ' + field, () => { pm.expect(['spotifyUrl', 'bandcampUrl', 'appleMusicUrl', 'deezerUrl', 'tidalUrl']).to.include(field); pm.expect(data[field], field).to.be.oneOf([undefined, null]); }));",
+          "  }",
+          "  const forbiddenKey = service.toLowerCase().replace(/ /g, '_') + '_' + scenario.toLowerCase().replace(/[- ]/g, '_') + '_forbidden_links_json';",
+          "  const forbiddenLinks = (pm.environment.get(forbiddenKey) || '').trim();",
+          "  if (forbiddenLinks) {",
+          "    let forbidden;",
+          "    pm.test('Forbidden links configuration is valid', () => { forbidden = JSON.parse(forbiddenLinks); pm.expect(forbidden).to.be.an('object').and.not.an('array'); });",
+          "    if (forbidden && typeof forbidden === 'object' && !Array.isArray(forbidden)) Object.entries(forbidden).forEach(([field, url]) => pm.test('Forbidden link not returned: ' + field, () => { pm.expect(['spotifyUrl', 'bandcampUrl', 'appleMusicUrl', 'deezerUrl', 'tidalUrl']).to.include(field); pm.expect(url).to.be.a('string').and.not.empty; pm.expect(data[field], field).not.to.equal(url); }));",
+          "  }",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "Spotify",
+      "item": [
+        { "name": "Spotify | Non-Latin", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Spotify | Track", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Spotify | Album", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Spotify | Deluxe", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } }
+      ]
+    },
+    {
+      "name": "Bandcamp",
+      "item": [
+        { "name": "Bandcamp | Non-Latin", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Bandcamp | Track", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Bandcamp | Album", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Bandcamp | Deluxe", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } }
+      ]
+    },
+    {
+      "name": "Apple Music",
+      "item": [
+        { "name": "Apple Music | Non-Latin", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Apple Music | Track", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Apple Music | Album", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Apple Music | Deluxe", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } }
+      ]
+    },
+    {
+      "name": "Deezer",
+      "item": [
+        { "name": "Deezer | Non-Latin", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Deezer | Track", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Deezer | Album", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Deezer | Deluxe", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } }
+      ]
+    },
+    {
+      "name": "Tidal",
+      "item": [
+        { "name": "Tidal | Non-Latin", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Tidal | Track", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Tidal | Album", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } },
+        { "name": "Tidal | Deluxe", "request": { "method": "GET", "url": "{{base_url}}/get_links?url={{encoded_input_url}}" } }
+      ]
+    }
+  ]
+}

@@ -229,6 +229,12 @@ test('findMatchingSpotifyAlbum prefers the result with matching album, artist, a
     assert.deepEqual(matchingAlbum, spotifySearchAlbumsResponse.data.searchV2.albums.items[0]);
 });
 
+test('findMatchingSpotifyAlbum uses shared edition matching with Spotify year precision', () => {
+    const original = spotifySearchAlbumsResponse.data.searchV2.albums.items[0];
+    const album = { ...original, data: { ...original.data, name: 'I Love My Computer (Deluxe)', date: { ...original.data.date, year: 2024 }, artists: { ...original.data.artists, items: [{ uri: 'spotify:artist:test', profile: { name: 'Test Artist' } }] } } };
+    assert.equal(findMatchingSpotifyAlbum([album], 'I Love My Computer, All My Friends Are Inside It', 'Test Artist', '2024-01-01'), album);
+});
+
 test('findMatchingSpotifyAlbum returns undefined when no candidate matches album or artist', () => {
     const matchingAlbum = findMatchingSpotifyAlbum(
         [
@@ -365,6 +371,30 @@ test('findSpotifyAlbumUrl returns a canonical album URL from search results', as
     assert.equal(requestedTerms, 'Touch Girl Apple Blossom Graceful');
     assert.equal(requestedLimit, 10);
     assert.equal(spotifyUrl, 'https://open.spotify.com/album/first-match');
+});
+
+test('Spotify logs album candidates and why their release years do not match', async () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    const client: SpotifyClient = {
+        async getAlbum() { throw new Error('not implemented'); },
+        async getTrack() { throw new Error('not implemented'); },
+        async searchTracks() { throw new Error('not implemented'); },
+        async searchAlbums() { return spotifySearchAlbumsResponse; },
+    };
+    try {
+        await assert.rejects(findSpotifyAlbumUrl('Graceful', 'Touch Girl Apple Blossom', '2020-01-01', client), /Album not found/);
+        const line = lines.find((entry) => entry.includes('Spotify album search results'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.outcome, 'no matching candidate or ambiguous variants');
+        assert.equal(context.candidates[0].titleMatches, true);
+        assert.equal(context.candidates[0].releaseDateMatches, false);
+        assert.equal(context.candidates[1].artistMatches, false);
+        assert.ok(lines.some((entry) => entry.includes('Searching Spotify catalog')));
+    } finally {
+        console.log = originalLog;
+    }
 });
 
 const spotifyTrackResponse: SpotifyTrackResponse = {
@@ -544,6 +574,32 @@ test('findMatchingSpotifyTrack prefers the result with matching track name and a
     assert.deepEqual(matchingTrack, spotifySearchTracksResponse.data.searchV2.tracksV2.items[0]);
 });
 
+test('findMatchingSpotifyTrack rejects matching titles by a different artist', () => {
+    const tracks = spotifySearchTracksResponse.data.searchV2.tracksV2.items;
+    assert.equal(findMatchingSpotifyTrack([tracks[1]], 'Graceful (Title Track)', 'Touch Girl Apple Blossom'), undefined);
+});
+
+test('findMatchingSpotifyTrack prefers a matching artist over an exact title by another artist', () => {
+    const [match, wrongArtist] = spotifySearchTracksResponse.data.searchV2.tracksV2.items;
+    const differentTitle = { item: { data: { ...match.item.data, name: 'Another Song' } } };
+    assert.equal(findMatchingSpotifyTrack([wrongArtist, differentTitle], 'Graceful (Title Track)', 'Touch Girl Apple Blossom'), differentTitle);
+});
+
+test('findMatchingSpotifyTrack matches any credited artist, ignoring case', () => {
+    const [first, second] = spotifySearchTracksResponse.data.searchV2.tracksV2.items;
+    const collaboration = { item: { data: { ...second.item.data, artists: { items: [...second.item.data.artists.items, ...first.item.data.artists.items] } } } };
+    assert.equal(findMatchingSpotifyTrack([collaboration], 'Graceful (Title Track)', 'touch girl apple blossom'), collaboration);
+});
+
+test('findMatchingSpotifyTrack matches symbol-only artists without matching empty or unrelated names', () => {
+    const [track] = spotifySearchTracksResponse.data.searchV2.tracksV2.items;
+    const withArtist = (name: string) => ({ item: { data: { ...track.item.data, artists: { items: [{ uri: 'artist', profile: { name } }] } } } });
+    const at = withArtist('@');
+    assert.equal(findMatchingSpotifyTrack([withArtist('!'), at], 'Graceful (Title Track)', '@'), at);
+    assert.equal(findMatchingSpotifyTrack([withArtist('!')], 'Graceful (Title Track)', '@'), undefined);
+    assert.equal(findMatchingSpotifyTrack([withArtist('')], 'Graceful (Title Track)', ''), undefined);
+});
+
 test('findSpotifyTrackUrl returns a canonical track URL from search results', async () => {
     let requestedTerms: string | undefined;
     let requestedLimit: number | undefined;
@@ -574,4 +630,48 @@ test('findSpotifyTrackUrl returns a canonical track URL from search results', as
     assert.equal(requestedTerms, 'Touch Girl Apple Blossom Graceful (Title Track)');
     assert.equal(requestedLimit, 10);
     assert.equal(trackUrl, 'https://open.spotify.com/track/track-match');
+});
+
+test('Spotify logs track scores and the selected candidate', async () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    const client: SpotifyClient = {
+        async getAlbum() { throw new Error('not implemented'); },
+        async searchAlbums() { throw new Error('not implemented'); },
+        async getTrack() { throw new Error('not implemented'); },
+        async searchTracks() { return spotifySearchTracksResponse; },
+    };
+    try {
+        await findSpotifyTrackUrl('Graceful (Title Track)', 'Touch Girl Apple Blossom', client);
+        const line = lines.find((entry) => entry.includes('Spotify track search results'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.selectedId, 'spotify:track:track-match');
+        assert.equal(context.candidates[0].score, 7);
+    } finally {
+        console.log = originalLog;
+    }
+});
+
+test('Spotify track lookup reports no matching artist rather than returning a wrong-artist result', async () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    const response = { data: { searchV2: { tracksV2: { items: [spotifySearchTracksResponse.data.searchV2.tracksV2.items[1]] } } } };
+    const client: SpotifyClient = {
+        async getAlbum() { throw new Error('not implemented'); },
+        async searchAlbums() { throw new Error('not implemented'); },
+        async getTrack() { throw new Error('not implemented'); },
+        async searchTracks() { return response; },
+    };
+    try {
+        await assert.rejects(findSpotifyTrackUrl('Graceful (Title Track)', 'Touch Girl Apple Blossom', client), /Track not found on Spotify/);
+        const line = lines.find((entry) => entry.includes('Spotify track search results'))!;
+        const context = JSON.parse(line.slice(line.indexOf(' - {') + 3));
+        assert.equal(context.outcome, 'no matching artist');
+        assert.equal(context.candidates[0].artistMatches, false);
+        assert.equal(context.candidates[0].score, null);
+    } finally {
+        console.log = originalLog;
+    }
 });
